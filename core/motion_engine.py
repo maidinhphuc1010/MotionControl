@@ -2,7 +2,8 @@
 HOTVER MOTION CONTROL - Motion Control Inference Engine
 Pipeline AI inference thực tế cho MimicMotion v1.1 + DWPose (Colab T4 16GB)
 và Wan2.2-Animate-14B (GPU >= 24GB VRAM).
-Không tạo video giả, không dùng tiến trình giả.
+Có mã lỗi riêng cho từng giai đoạn, kiểm tra tensor shape/dtype/device,
+xác minh file MP4 đầu ra hợp lệ và không che giấu lỗi.
 """
 
 from __future__ import annotations
@@ -21,18 +22,24 @@ from PIL import Image
 
 from config import GenerationConfig, OUTPUTS_DIR, TEMP_DIR
 from core.gpu_manager import GPUManager, GPUProfile
+from core.health_check import run_system_health_check
 from core.model_loader import ModelLoader
 from core.post_processing import PostProcessor
-from core.pose_extractor import DWPoseExtractor, render_pose_preview_video
+from core.pose_extractor import DWPoseExtractor, PoseDetectionError, render_pose_preview_video
 from core.video_processor import (
+    FFmpegEncodeError,
+    MediaValidationError,
     extract_normalized_video_frames,
     mux_audio_from_source,
     preprocess_reference_image,
+    probe_video_duration_and_fps,
+    resolve_target_duration,
     save_frames_to_mp4,
     validate_image_file,
     validate_video_file,
+    verify_mp4_playable,
 )
-from utils.logger import get_logger
+from utils.logger import get_logger, redact_secrets
 
 logger = get_logger("motion_engine")
 
@@ -44,6 +51,16 @@ except ImportError:
 
 ProgressCallback = Callable[[float, str], None]
 CancelCheck = Callable[[], bool]
+
+
+class PipelineStageError(RuntimeError):
+    """Lỗi có gắn mã giai đoạn cụ thể để dễ chẩn đoán trên Colab và UI."""
+
+    def __init__(self, code: str, stage: str, message: str):
+        self.code = code
+        self.stage = stage
+        self.clean_message = redact_secrets(message)
+        super().__init__(f"[{code}] ({stage}) {self.clean_message}")
 
 
 @dataclass
@@ -58,11 +75,13 @@ class GenerationResult:
     seed_used: int
     engine_id: str
     audio_muxed: bool
+    frames_generated: int
+    actual_duration_sec: float
     notes: str
 
 
 class MotionControlEngine:
-    """Bộ điều phối toàn bộ 13 bước của pipeline HOTVER MOTION CONTROL."""
+    """Bộ điều phối pipeline thực tế 20 bước của HOTVER MOTION CONTROL."""
 
     def __init__(
         self,
@@ -93,12 +112,19 @@ class MotionControlEngine:
         return self._dwpose
 
     def unload_active_pipeline(self) -> None:
-        """Giải phóng pipeline hiện tại khỏi VRAM."""
+        """Giải phóng toàn bộ model đang giữ trong VRAM (không giữ đồng thời nhiều model nặng)."""
         if self._active_pipeline is not None:
             del self._active_pipeline
             self._active_pipeline = None
             self._active_engine_id = None
         self.gpu_manager.clear_vram()
+
+    def unload_dwpose(self) -> None:
+        """Giải phóng phiên ONNX DWPose trước khi nạp diffusion model trên GPU T4 15GB."""
+        if self._dwpose is not None:
+            del self._dwpose
+            self._dwpose = None
+            self.gpu_manager.clear_vram()
 
     def preview_pose_skeleton(
         self,
@@ -110,9 +136,7 @@ class MotionControlEngine:
         duration_sec: int = 5,
         progress_cb: Optional[ProgressCallback] = None,
     ) -> Path:
-        """
-        Tạo video xem trước Pose Skeleton (DWPose) trước khi chạy model tạo video chính thức.
-        """
+        """Tạo video xem trước Pose Skeleton (DWPose) trước khi chạy model tạo video chính thức."""
         if progress_cb:
             progress_cb(0.05, "Đang kiểm tra ảnh nhân vật và video tham chiếu...")
         validate_image_file(image_path)
@@ -148,29 +172,34 @@ class MotionControlEngine:
         if self._active_engine_id == "mimicmotion" and self._active_pipeline is not None:
             return self._active_pipeline
 
+        # Giải phóng DWPose ONNX trên T4 để tối đa VRAM cho MimicMotion
+        if profile.tier in ("low", "t4"):
+            self.unload_dwpose()
         self.unload_active_pipeline()
+
         self.model_loader.ensure_mimicmotion_repo(
-            progress_cb=lambda msg: progress_cb(0.26, msg) if progress_cb else None
+            progress_cb=lambda msg: progress_cb(0.28, msg) if progress_cb else None
         )
         svd_dir, ckpt_path = self.model_loader.ensure_mimicmotion_weights(
             hf_token=hf_token,
-            progress_cb=lambda msg: progress_cb(0.30, msg) if progress_cb else None,
+            progress_cb=lambda msg: progress_cb(0.32, msg) if progress_cb else None,
         )
 
         if torch is None:
-            raise ImportError("PyTorch chưa được cài đặt.")
+            raise PipelineStageError("E07_MODEL_LOAD", "Nạp model", "PyTorch chưa được cài đặt.")
 
         try:
             from omegaconf import OmegaConf
             from mimicmotion.utils.loader import create_pipeline
         except ImportError as exc:
-            raise ImportError(
-                "Thiếu dependency của Tencent/MimicMotion (omegaconf / diffusers / einops / decord). "
-                f"Vui lòng chạy lại install.sh. Chi tiết: {exc}"
+            raise PipelineStageError(
+                "E07_MODEL_LOAD",
+                "Nạp MimicMotion",
+                f"Thiếu dependency của Tencent/MimicMotion (omegaconf/diffusers/einops/decord). Chi tiết: {exc}",
             ) from exc
 
         if progress_cb:
-            progress_cb(0.36, "Đang nạp MimicMotion v1.1 vào GPU...")
+            progress_cb(0.36, f"Đang nạp MimicMotion v1.1 + SVD XT 1.1 ({profile.dtype_name})...")
 
         dtype = self.gpu_manager.get_torch_dtype(profile)
         device = torch.device(self.gpu_manager.get_device())
@@ -181,13 +210,12 @@ class MotionControlEngine:
                 "ckpt_path": str(ckpt_path),
             }
         )
-        # Chữ ký create_pipeline(infer_config, device) trong Tencent/MimicMotion
         pipeline = create_pipeline(infer_cfg, device)
         if hasattr(pipeline, "to"):
             try:
                 pipeline.to(dtype=dtype)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Không thể ép dtype=%s lên toàn bộ pipeline: %s", dtype, exc)
 
         self.gpu_manager.apply_pipeline_optimizations(pipeline, profile)
         self._active_pipeline = pipeline
@@ -204,6 +232,7 @@ class MotionControlEngine:
         if self._active_engine_id == "wan_animate" and self._active_pipeline is not None:
             return self._active_pipeline
 
+        self.unload_dwpose()
         self.unload_active_pipeline()
         wan_dir = self.model_loader.ensure_wan_animate_weights(
             hf_token=hf_token,
@@ -211,12 +240,12 @@ class MotionControlEngine:
         )
 
         if torch is None:
-            raise ImportError("PyTorch chưa được cài đặt.")
+            raise PipelineStageError("E07_MODEL_LOAD", "Nạp model", "PyTorch chưa được cài đặt.")
 
         try:
             from diffusers import DiffusionPipeline
         except ImportError as exc:
-            raise ImportError(f"Thiếu thư viện diffusers: {exc}") from exc
+            raise PipelineStageError("E07_MODEL_LOAD", "Nạp Wan2.2", f"Thiếu thư viện diffusers: {exc}") from exc
 
         if progress_cb:
             progress_cb(0.36, "Đang nạp Wan2.2-Animate-14B vào GPU (BF16 + Group Offload)...")
@@ -224,7 +253,6 @@ class MotionControlEngine:
         dtype = torch.bfloat16 if profile.dtype_name == "bfloat16" else torch.float16
         pipeline = DiffusionPipeline.from_pretrained(str(wan_dir), torch_dtype=dtype)
 
-        # Áp dụng group offload cho transformer 14B trên GPU 24GB-40GB
         transformer = getattr(pipeline, "transformer", None)
         if transformer is not None and hasattr(transformer, "enable_group_offload") and profile.total_vram_gb < 60:
             try:
@@ -259,36 +287,50 @@ class MotionControlEngine:
         progress_cb: Optional[ProgressCallback],
         cancel_check: Optional[CancelCheck],
     ) -> List[np.ndarray]:
-        """
-        Chạy MimicMotionPipeline thực tế với hỗ trợ sliding-window chunking
-        và tối ưu hóa VRAM cho Colab T4.
-        """
+        """Chạy MimicMotionPipeline thực tế với kiểm tra shape/dtype/device và tối ưu VRAM cho T4."""
         assert torch is not None
         device = self.gpu_manager.get_device()
         dtype = self.gpu_manager.get_torch_dtype(profile)
 
-        # Chuyển pose skeleton sang tensor (F, 3, H, W) chuẩn hóa [-1, 1] theo chuẩn MimicMotion
-        pose_np = np.stack(skeleton_frames, axis=0).astype(np.float32) / 255.0
-        pose_tensor = torch.from_numpy(pose_np).permute(0, 3, 1, 2)  # (F, C, H, W)
-        pose_tensor = pose_tensor * 2.0 - 1.0
-
-        # Chèn ảnh tham chiếu pose ở đầu theo kiến trúc MimicMotion nếu pipeline yêu cầu
-        num_frames = len(skeleton_frames)
-        tile_size = min(cfg.tile_size, profile.recommended_tile_size if profile.tier == "t4" else cfg.tile_size)
-        tile_size = max(8, min(tile_size, num_frames))
-        tile_overlap = min(cfg.tile_overlap, max(2, tile_size // 4))
-        decode_chunk = min(cfg.decode_chunk_size, profile.recommended_decode_chunk)
-
         w, h = cfg.native_dims()
+        if ref_image.size != (w, h):
+            raise PipelineStageError(
+                "E08_AI_INFERENCE",
+                "Kiểm tra đầu vào AI",
+                f"Kích thước ảnh tham chiếu {ref_image.size} không khớp kích thước đích ({w}, {h}).",
+            )
+
+        pose_np = np.stack(skeleton_frames, axis=0).astype(np.float32) / 255.0
+        if pose_np.ndim != 4 or pose_np.shape[1:] != (h, w, 3):
+            raise PipelineStageError(
+                "E08_AI_INFERENCE",
+                "Kiểm tra tensor Pose",
+                f"Shape tensor pose không hợp lệ: {pose_np.shape}, kỳ vọng (F, {h}, {w}, 3).",
+            )
+
+        # (F, 3, H, W) chuẩn hóa [-1, 1] theo đúng chuẩn Tencent/MimicMotion
+        pose_tensor = torch.from_numpy(pose_np).permute(0, 3, 1, 2) * 2.0 - 1.0
+        pose_tensor = pose_tensor.to(device=device, dtype=dtype)
+
+        num_frames = len(skeleton_frames)
+        tile_size, tile_overlap, decode_chunk, window_note = self.gpu_manager.compute_optimal_window_params(
+            profile=profile,
+            num_frames=num_frames,
+            requested_tile_size=cfg.tile_size,
+            requested_overlap=cfg.tile_overlap,
+            requested_decode_chunk=cfg.decode_chunk_size,
+        )
+        if window_note and progress_cb:
+            progress_cb(0.39, window_note)
+
         generator = torch.Generator(device=device).manual_seed(seed)
 
-        # Kiểm tra signature thực tế của pipeline.__call__ để truyền đúng tham số
         sig = inspect.signature(pipeline.__call__)
         valid_params = set(sig.parameters.keys())
 
         call_kwargs: dict[str, Any] = {
             "image": ref_image,
-            "image_pose": pose_tensor.to(device=device, dtype=dtype),
+            "image_pose": pose_tensor,
             "num_frames": num_frames,
             "height": h,
             "width": w,
@@ -313,7 +355,6 @@ class MotionControlEngine:
             if "min_guidance_scale" in valid_params:
                 call_kwargs["min_guidance_scale"] = max(1.0, float(cfg.guidance_scale) * 0.5)
 
-        # Callback tiến trình thực tế theo từng step denoising
         if "callback_on_step_end" in valid_params:
             def _step_cb(_pipe, step_idx, _timestep, callback_kwargs):
                 self._check_cancel(cancel_check)
@@ -321,20 +362,29 @@ class MotionControlEngine:
                     frac = (step_idx + 1) / max(1, cfg.inference_steps)
                     progress_cb(
                         0.40 + frac * 0.42,
-                        f"Đang suy luận AI MimicMotion: bước {step_idx + 1}/{cfg.inference_steps}...",
+                        f"Suy luận MimicMotion ({num_frames} frames, {w}x{h}): "
+                        f"step {step_idx + 1}/{cfg.inference_steps}",
                     )
                 return callback_kwargs
 
             call_kwargs["callback_on_step_end"] = _step_cb
 
-        # Chỉ giữ lại tham số thực sự được pipeline hỗ trợ
+        # Chỉ truyền tham số thực sự có trong chữ ký pipeline chính thức
         filtered_kwargs = {k: v for k, v in call_kwargs.items() if k in valid_params}
 
         if progress_cb:
-            progress_cb(0.40, f"Đang tạo {num_frames} khung hình bằng MimicMotion v1.1 ({w}x{h})...")
+            progress_cb(
+                0.40,
+                f"Đang suy luận MimicMotion v1.1: {num_frames} frames ({w}x{h}), "
+                f"tile={tile_size}, decode_chunk={decode_chunk}...",
+            )
 
         with torch.inference_mode():
             result = pipeline(**filtered_kwargs)
+
+        # Giải phóng pose_tensor ngay lập tức sau inference
+        del pose_tensor
+        self.gpu_manager.clear_vram()
 
         frames_out = result.frames[0] if hasattr(result, "frames") else result[0]
         output_frames: List[np.ndarray] = []
@@ -346,6 +396,13 @@ class MotionControlEngine:
                 if arr.dtype != np.uint8:
                     arr = np.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np.uint8)
                 output_frames.append(arr)
+
+        if not output_frames:
+            raise PipelineStageError(
+                "E08_AI_INFERENCE",
+                "Decode khung hình",
+                "MimicMotion không trả về khung hình nào sau suy luận.",
+            )
 
         return output_frames
 
@@ -359,7 +416,6 @@ class MotionControlEngine:
         progress_cb: Optional[ProgressCallback],
         cancel_check: Optional[CancelCheck],
     ) -> List[np.ndarray]:
-        """Chạy Wan2.2-Animate-14B thực tế qua Diffusers trên GPU >= 24GB VRAM."""
         assert torch is not None
         w, h = cfg.native_dims()
         generator = torch.Generator(device="cuda").manual_seed(seed)
@@ -385,7 +441,8 @@ class MotionControlEngine:
                     frac = (step_idx + 1) / max(1, cfg.inference_steps)
                     progress_cb(
                         0.40 + frac * 0.42,
-                        f"Đang suy luận Wan2.2-Animate-14B: bước {step_idx + 1}/{cfg.inference_steps}...",
+                        f"Suy luận Wan2.2-Animate-14B ({len(pose_pils)} frames): "
+                        f"step {step_idx + 1}/{cfg.inference_steps}",
                     )
                 return callback_kwargs
 
@@ -393,7 +450,7 @@ class MotionControlEngine:
 
         filtered_kwargs = {k: v for k, v in call_kwargs.items() if k in valid_params}
         if progress_cb:
-            progress_cb(0.40, f"Đang tạo {len(pose_pils)} khung hình bằng Wan2.2-Animate-14B ({w}x{h})...")
+            progress_cb(0.40, f"Đang suy luận Wan2.2-Animate-14B ({len(pose_pils)} frames, {w}x{h})...")
 
         with torch.inference_mode():
             result = pipeline(**filtered_kwargs)
@@ -408,6 +465,13 @@ class MotionControlEngine:
                 if arr.dtype != np.uint8:
                     arr = np.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np.uint8)
                 output_frames.append(arr)
+
+        if not output_frames:
+            raise PipelineStageError(
+                "E08_AI_INFERENCE",
+                "Decode khung hình",
+                "Wan2.2-Animate-14B không trả về khung hình nào sau suy luận.",
+            )
         return output_frames
 
     def generate(
@@ -416,7 +480,7 @@ class MotionControlEngine:
         progress_cb: Optional[ProgressCallback] = None,
         cancel_check: Optional[CancelCheck] = None,
     ) -> GenerationResult:
-        """Thực thi trọn vẹn pipeline 13 bước tạo video Motion Control."""
+        """Thực thi trọn vẹn pipeline 20 giai đoạn tạo video Motion Control thực tế."""
         t_start = time.time()
         run_id = uuid.uuid4().hex[:10]
         run_temp_dir = TEMP_DIR / f"run_{run_id}"
@@ -424,47 +488,83 @@ class MotionControlEngine:
         pose_preview_path: Optional[Path] = None
 
         try:
-            # Bước 1: Kiểm tra GPU & CUDA
+            # Giai đoạn 1: Kiểm tra GPU & sức khỏe hệ thống
             if progress_cb:
-                progress_cb(0.02, "Bước 1/13: Đang kiểm tra GPU, CUDA và cấu hình VRAM...")
+                progress_cb(0.02, "[1/12] Kiểm tra GPU, CUDA, VRAM và sức khỏe hệ thống...")
             self._check_cancel(cancel_check)
+
             ok_gpu, gpu_msg = self.gpu_manager.validate_config_for_gpu(cfg)
             if not ok_gpu:
-                raise RuntimeError(gpu_msg)
+                raise PipelineStageError("E02_GPU_VRAM", "Kiểm tra GPU/VRAM", gpu_msg)
             profile = self.gpu_manager.detect_profile()
 
-            # Bước 2 & 3: Kiểm tra ảnh và video đầu vào
+            health = run_system_health_check(check_remote_hf=False, require_gpu=True)
+            if not health.can_generate:
+                failed_list = "; ".join(f"{f.name}: {f.detail}" for f in health.required_failures)
+                raise PipelineStageError(
+                    "E01_HEALTH_CHECK",
+                    "Kiểm tra hệ thống",
+                    f"Hệ thống chưa đạt điều kiện bắt buộc để tạo video: {failed_list}",
+                )
+
+            # Giai đoạn 2: Kiểm tra ảnh nhân vật, video mẫu & thời lượng (>= 10s, không tự lặp)
             if progress_cb:
-                progress_cb(0.05, "Bước 3/13: Đang kiểm tra ảnh nhân vật và video chuyển động mẫu...")
-            validate_image_file(cfg.image_path)
-            video_meta = validate_video_file(cfg.video_path)
+                progress_cb(0.05, "[2/12] Kiểm tra định dạng, metadata & thời lượng video mẫu (>= 10 giây)...")
+            try:
+                validate_image_file(cfg.image_path)
+                video_meta = validate_video_file(cfg.video_path)
+                target_duration_sec = resolve_target_duration(
+                    video_meta,
+                    requested_duration_sec=float(cfg.duration_sec),
+                    use_reference_duration=bool(cfg.use_reference_duration),
+                )
+            except MediaValidationError as exc:
+                raise PipelineStageError("E03_MEDIA_VALIDATE", "Kiểm tra đầu vào", str(exc)) from exc
             self._check_cancel(cancel_check)
 
-            # Bước 4 & 5: Tiền xử lý ảnh nhân vật + chuẩn hóa FPS & kích thước video mẫu
+            # Giai đoạn 3: Tiền xử lý ảnh & chuẩn hóa FPS/kích thước video mẫu (giữ nguyên toàn bộ thời lượng)
             native_w, native_h = cfg.native_dims()
             if progress_cb:
-                progress_cb(0.10, f"Bước 4-5/13: Tiền xử lý ảnh & chuẩn hóa video về {native_w}x{native_h} @ {cfg.fps} FPS...")
-            ref_image = preprocess_reference_image(cfg.image_path, native_w, native_h)
-            video_frames, actual_duration = extract_normalized_video_frames(
-                cfg.video_path, native_w, native_h, cfg.fps, float(cfg.duration_sec)
-            )
+                progress_cb(
+                    0.10,
+                    f"[3/12] Chuẩn hóa ảnh & video {target_duration_sec:.1f}s về {native_w}x{native_h} @ {cfg.fps} FPS...",
+                )
+            try:
+                ref_image = preprocess_reference_image(cfg.image_path, native_w, native_h)
+                video_frames, actual_duration = extract_normalized_video_frames(
+                    cfg.video_path, native_w, native_h, cfg.fps, target_duration_sec
+                )
+            except Exception as exc:
+                raise PipelineStageError("E04_FRAME_PREP", "Tiền xử lý khung hình", str(exc)) from exc
             self._check_cancel(cancel_check)
 
-            # Bước 6: Trích xuất pose toàn thân bằng DWPose + lưu pose preview
+            # Giai đoạn 4: Trích xuất DWPose toàn thân + căn chỉnh tỷ lệ
             if progress_cb:
-                progress_cb(0.15, "Bước 6/13: Đang trích xuất chuyển động toàn thân (DWPose)...")
-            dwpose = self._get_dwpose(progress_cb)
-            skeleton_frames, _ = dwpose.extract_sequence_and_align(
-                ref_image,
-                video_frames,
-                progress_cb=lambda frac, msg: progress_cb(0.15 + frac * 0.12, msg) if progress_cb else None,
-                cancel_check=cancel_check,
-            )
-            pose_preview_path = OUTPUTS_DIR / f"pose_{run_id}.mp4"
-            render_pose_preview_video(skeleton_frames, pose_preview_path, fps=cfg.fps)
+                progress_cb(0.15, f"[4/12] Trích xuất DWPose cho {len(video_frames)} khung hình...")
+            try:
+                dwpose = self._get_dwpose(progress_cb)
+                skeleton_frames, _ = dwpose.extract_sequence_and_align(
+                    ref_image,
+                    video_frames,
+                    progress_cb=lambda frac, msg: progress_cb(0.15 + frac * 0.11, msg) if progress_cb else None,
+                    cancel_check=cancel_check,
+                )
+            except (PoseDetectionError, InterruptedError):
+                raise
+            except Exception as exc:
+                raise PipelineStageError("E05_POSE_DETECT", "Trích xuất DWPose", str(exc)) from exc
+
+            # Giai đoạn 5: Xuất video xem trước Pose Skeleton
+            if progress_cb:
+                progress_cb(0.27, "[5/12] Đang xuất video Pose Skeleton (FFmpeg H.264)...")
+            try:
+                pose_preview_path = OUTPUTS_DIR / f"pose_{run_id}.mp4"
+                render_pose_preview_video(skeleton_frames, pose_preview_path, fps=cfg.fps)
+            except FFmpegEncodeError as exc:
+                raise PipelineStageError("E06_POSE_PREVIEW", "Xuất Pose Skeleton", str(exc)) from exc
             self._check_cancel(cancel_check)
 
-            # Bước 7: Nạp model & chạy AI Motion Transfer thực tế
+            # Giai đoạn 6 & 7: Nạp model & chạy AI Motion Transfer thực tế
             seed_used = cfg.seed if cfg.seed >= 0 else random.randint(0, 2**31 - 1)
             try:
                 if cfg.engine_id == "wan_animate":
@@ -477,80 +577,117 @@ class MotionControlEngine:
                     generated_frames = self._run_mimicmotion_inference(
                         pipeline, ref_image, skeleton_frames, cfg, profile, seed_used, progress_cb, cancel_check
                     )
+            except (PipelineStageError, InterruptedError):
+                raise
             except Exception as exc:
                 if self.gpu_manager.is_oom_error(exc):
                     self.unload_active_pipeline()
-                    raise RuntimeError(self.gpu_manager.format_oom_message(exc, cfg)) from exc
-                raise
+                    raise PipelineStageError(
+                        "E08_AI_INFERENCE",
+                        "CUDA Out of Memory",
+                        self.gpu_manager.format_oom_message(exc, cfg),
+                    ) from exc
+                raise PipelineStageError("E08_AI_INFERENCE", "Suy luận AI", str(exc)) from exc
 
             self._check_cancel(cancel_check)
 
-            # Bước 8: Xuất video thô sau AI inference
+            # Giai đoạn 8: Encode video MP4 thô sau AI inference
             if progress_cb:
-                progress_cb(0.84, "Bước 8/13: Đang ghép khung hình hậu kỳ...")
+                progress_cb(0.84, f"[8/12] Đang encode {len(generated_frames)} khung hình ra MP4 H.264...")
             raw_mp4 = run_temp_dir / "raw_generated.mp4"
-            save_frames_to_mp4(generated_frames, raw_mp4, fps=cfg.fps)
+            try:
+                save_frames_to_mp4(generated_frames, raw_mp4, fps=cfg.fps, cancel_check=cancel_check)
+            except FFmpegEncodeError as exc:
+                raise PipelineStageError("E09_VIDEO_ENCODE", "Encode MP4", str(exc)) from exc
 
             current_video = raw_mp4
             final_fps = cfg.fps
             final_w, final_h = native_w, native_h
-            notes_parts: List[str] = [f"Độ phân giải gốc: {native_w}x{native_h} ({cfg.native_resolution}) @ {cfg.fps} FPS"]
+            notes_parts: List[str] = [
+                f"Độ phân giải gốc: {native_w}x{native_h} ({cfg.native_resolution}) @ {cfg.fps} FPS ({len(generated_frames)} frames)"
+            ]
 
-            # Bước 9: Nội suy FPS & Upscale nếu người dùng bật
-            if cfg.interpolate_fps and cfg.target_fps > cfg.fps:
-                if progress_cb:
-                    progress_cb(0.88, f"Bước 9/13: Đang nội suy khung hình lên {cfg.target_fps} FPS...")
-                interp_mp4 = run_temp_dir / "interpolated.mp4"
-                current_video, interp_note = self.post_processor.interpolate_fps(
-                    current_video, interp_mp4, target_fps=cfg.target_fps
-                )
-                final_fps = cfg.target_fps
-                notes_parts.append(interp_note)
-
-            if cfg.upscale_enabled:
-                up_w, up_h = cfg.upscale_dims()
-                if up_w > final_w or up_h > final_h:
+            # Giai đoạn 9: Nội suy FPS & Post-Upscale nếu được bật
+            try:
+                if cfg.interpolate_fps and cfg.target_fps > cfg.fps:
                     if progress_cb:
-                        progress_cb(0.92, f"Bước 9/13: Đang nâng cấp độ phân giải lên {up_w}x{up_h} ({cfg.upscale_resolution})...")
-                    up_mp4 = run_temp_dir / "upscaled.mp4"
-                    current_video, up_note = self.post_processor.upscale_video(
-                        current_video, up_mp4, target_width=up_w, target_height=up_h
+                        progress_cb(0.88, f"[9/12] Đang nội suy khung hình lên {cfg.target_fps} FPS...")
+                    interp_mp4 = run_temp_dir / "interpolated.mp4"
+                    current_video, interp_note = self.post_processor.interpolate_fps(
+                        current_video, interp_mp4, target_fps=cfg.target_fps
                     )
-                    final_w, final_h = up_w, up_h
-                    notes_parts.append(up_note)
+                    final_fps = cfg.target_fps
+                    notes_parts.append(interp_note)
 
-            # Bước 10 & 11: Ghép âm thanh gốc (nếu bật) và xuất MP4 cuối cùng
+                if cfg.upscale_enabled:
+                    up_w, up_h = cfg.upscale_dims()
+                    if up_w > final_w or up_h > final_h:
+                        if progress_cb:
+                            progress_cb(0.92, f"[9/12] Đang nâng cấp hậu kỳ lên {up_w}x{up_h} ({cfg.upscale_resolution})...")
+                        up_mp4 = run_temp_dir / "upscaled.mp4"
+                        current_video, up_note = self.post_processor.upscale_video(
+                            current_video, up_mp4, target_width=up_w, target_height=up_h
+                        )
+                        final_w, final_h = up_w, up_h
+                        notes_parts.append(up_note)
+            except Exception as exc:
+                raise PipelineStageError("E10_POST_PROCESS", "Hậu kỳ video", str(exc)) from exc
+
+            # Giai đoạn 10: Ghép âm thanh gốc (nếu bật) & lưu vào OUTPUTS_DIR (có thể là Google Drive)
+            OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
             final_mp4 = OUTPUTS_DIR / f"hotver_motion_{run_id}.mp4"
             audio_muxed = False
-            if cfg.keep_audio and video_meta.has_audio:
-                if progress_cb:
-                    progress_cb(0.96, "Bước 10/13: Đang ghép âm thanh từ video tham chiếu...")
-                final_mp4, audio_muxed, audio_msg = mux_audio_from_source(
-                    current_video, cfg.video_path, final_mp4, duration_sec=actual_duration
-                )
-                notes_parts.append(audio_msg)
-            else:
-                shutil.copy2(current_video, final_mp4)
-                notes_parts.append("Không giữ âm thanh gốc.")
+            try:
+                if cfg.keep_audio and video_meta.has_audio:
+                    if progress_cb:
+                        progress_cb(0.96, "[10/12] Đang ghép âm thanh AAC từ video tham chiếu...")
+                    final_mp4, audio_muxed, audio_msg = mux_audio_from_source(
+                        current_video, cfg.video_path, final_mp4, duration_sec=actual_duration
+                    )
+                    notes_parts.append(audio_msg)
+                else:
+                    shutil.copy2(current_video, final_mp4)
+                    notes_parts.append("Không giữ âm thanh gốc.")
+            except Exception as exc:
+                raise PipelineStageError("E11_AUDIO_MUX", "Ghép âm thanh", str(exc)) from exc
+
+            # Giai đoạn 11: Xác minh file MP4 kết quả bằng FFprobe (kiểm tra thời lượng >= yêu cầu & FPS)
+            if progress_cb:
+                progress_cb(0.98, "[11/12] Đang xác minh thời lượng & FPS thực tế bằng FFprobe...")
+            ok_final, verify_msg = verify_mp4_playable(
+                final_mp4,
+                min_expected_duration_sec=target_duration_sec,
+            )
+            if not ok_final:
+                raise PipelineStageError("E12_OUTPUT_VERIFY", "Xác minh thời lượng & MP4", verify_msg)
+
+            probe = probe_video_duration_and_fps(final_mp4)
+            notes_parts.append(verify_msg)
 
             elapsed = round(time.time() - t_start, 2)
             if progress_cb:
-                progress_cb(1.0, f"Hoàn tất tạo video MP4 trong {elapsed:.1f} giây!")
+                progress_cb(
+                    1.0,
+                    f"[12/12] Hoàn tất video {probe['duration_sec']:.2f}s @ {probe['fps']:.1f} FPS trong {elapsed:.1f}s!",
+                )
 
             return GenerationResult(
                 output_video_path=final_mp4,
                 pose_preview_path=pose_preview_path,
                 elapsed_sec=elapsed,
                 native_resolution_str=f"{native_w}x{native_h} ({cfg.native_resolution})",
-                final_resolution_str=f"{final_w}x{final_h}" + (f" (Upscale {cfg.upscale_resolution})" if cfg.upscale_enabled else " (Gốc)"),
+                final_resolution_str=f"{final_w}x{final_h}"
+                + (f" (Upscale {cfg.upscale_resolution})" if cfg.upscale_enabled else " (Gốc)"),
                 native_fps=cfg.fps,
                 final_fps=final_fps,
                 seed_used=seed_used,
                 engine_id=cfg.engine_id,
                 audio_muxed=audio_muxed,
+                frames_generated=len(generated_frames),
+                actual_duration_sec=float(probe["duration_sec"]),
                 notes=" | ".join(notes_parts),
             )
         finally:
-            # Bước 13: Giải phóng VRAM và dọn dẹp file tạm
+            # Chỉ dọn thư mục tạm run_temp_dir, tuyệt đối KHÔNG chạm vào OUTPUTS_DIR
             shutil.rmtree(run_temp_dir, ignore_errors=True)
             self.gpu_manager.clear_vram()

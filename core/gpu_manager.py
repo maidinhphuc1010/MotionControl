@@ -186,9 +186,9 @@ class GPUManager:
 
         if profile.total_vram_gb < spec.min_vram_gb:
             suggestion = (
-                "Vui lòng chuyển sang engine 'MimicMotion v1.1 + DWPose' và chế độ FAST MODE (480p, 5 giây)."
+                "Vui lòng chuyển sang engine 'MimicMotion v1.1 + DWPose' và chế độ FAST MODE (480p, 12 FPS, 10 giây)."
                 if cfg.engine_id == "wan_animate"
-                else "Vui lòng chọn FAST MODE (480p, 12 FPS, 5 giây) hoặc chuyển sang GPU Colab T4/L4/A100."
+                else "Vui lòng chọn FAST MODE (480p, 12 FPS, 10 giây — giữ nguyên thời lượng, giảm độ phân giải/FPS) hoặc chuyển sang GPU Colab T4/L4/A100."
             )
             return (
                 False,
@@ -264,17 +264,58 @@ class GPUManager:
                 pass
         logger.info("Đã giải phóng CUDA Cache và bộ nhớ đệm.")
 
+    def compute_optimal_window_params(
+        self,
+        profile: GPUProfile,
+        num_frames: int,
+        requested_tile_size: int,
+        requested_overlap: int,
+        requested_decode_chunk: int,
+    ) -> Tuple[int, int, int, Optional[str]]:
+        """
+        Tính toán cửa sổ Temporal Context Window / Sliding Window (tile_size, tile_overlap)
+        và VAE decode chunking phù hợp với VRAM thực tế.
+        KHÔNG BAO GIỜ cắt ngắn số frame / thời lượng video khi VRAM thấp — chỉ thu gọn cửa sổ xử lý.
+        """
+        max_tile = profile.recommended_tile_size if profile.tier in ("low", "t4") else requested_tile_size
+        tile_size = max(8, min(requested_tile_size, max_tile, num_frames))
+        # Giữ tỷ lệ chồng lấn 25%–33% (tối thiểu 4 frame khi video dài > tile_size) để giữ nhất quán khuôn mặt & chuyển động
+        min_overlap = 4 if num_frames > tile_size else 2
+        max_overlap = max(min_overlap, tile_size // 3)
+        tile_overlap = max(min_overlap, min(requested_overlap, max_overlap))
+        if tile_overlap >= tile_size:
+            tile_overlap = max(2, tile_size // 4)
+
+        decode_chunk = max(2, min(requested_decode_chunk, profile.recommended_decode_chunk))
+        if profile.tier in ("low", "t4") and num_frames >= 120:
+            # Video >= 10s trên T4 15-16GB: giữ decode_chunk nhỏ (2-4) để tránh OOM ở bước VAE decode
+            decode_chunk = min(decode_chunk, 4)
+
+        note: Optional[str] = None
+        if tile_size < requested_tile_size or decode_chunk < requested_decode_chunk:
+            note = (
+                f"Đã tối ưu cửa sổ trượt cho {profile.device_name}: "
+                f"Temporal Window={tile_size} frames, Overlap={tile_overlap} frames, "
+                f"VAE Decode Chunk={decode_chunk} (giữ nguyên toàn bộ {num_frames} frames)."
+            )
+            logger.info(note)
+        return tile_size, tile_overlap, decode_chunk, note
+
     @staticmethod
     def format_oom_message(exc: Exception, cfg: GenerationConfig) -> str:
-        """Tạo thông báo hướng dẫn chi tiết khi xảy ra lỗi CUDA Out of Memory."""
+        """
+        Tạo thông báo hướng dẫn khi xảy ra lỗi CUDA Out of Memory.
+        Ưu tiên giảm độ phân giải, FPS hoặc kích thước cửa sổ xử lý thay vì cắt ngắn thời lượng video.
+        """
         return (
             "Lỗi thiếu bộ nhớ GPU (CUDA Out of Memory).\n"
             f"Cấu hình hiện tại: Engine={cfg.engine_id}, Độ phân giải gốc={cfg.native_resolution}, "
-            f"FPS={cfg.fps}, Thời lượng={cfg.duration_sec}s.\n"
-            "Đề xuất khắc phục:\n"
-            "1. Chuyển sang chế độ FAST MODE (480p gốc, 12 FPS, 5 giây).\n"
-            "2. Giảm thời lượng video hoặc giảm Inference Steps xuống 15-20.\n"
-            "3. Nếu cần 720p/1080p, hãy giữ độ phân giải gốc 480p và bật Upscale hậu kỳ.\n"
+            f"FPS={cfg.fps}, Thời lượng={cfg.duration_sec}s, Window={cfg.tile_size}.\n"
+            "Đề xuất khắc phục (giữ nguyên thời lượng video >= 10 giây):\n"
+            "1. Giảm Độ phân giải tạo gốc xuống 480p (và bật Upscale hậu kỳ nếu cần 720p/1080p).\n"
+            "2. Giảm FPS tạo gốc xuống 12 FPS (và bật Nội suy FPS hậu kỳ nếu cần 24/30 FPS).\n"
+            "3. Chọn FAST MODE để thu gọn Temporal Context Window (16 frames) và VAE Decode Chunk.\n"
+            "4. Giảm Inference Steps xuống 15-18 hoặc chuyển sang GPU L4 (24GB) / A100 (40GB+).\n"
             f"Chi tiết kỹ thuật: {exc}"
         )
 

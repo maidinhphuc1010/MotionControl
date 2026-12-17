@@ -11,12 +11,19 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 # ==============================================================================
-# ĐƯỜNG DẪN DỰ ÁN
+# CẤU HÌNH HUGGING FACE MẶC ĐỊNH (TẮT XET TRƯỚC KHI IMPORT HUGGINGFACE_HUB)
 # ==============================================================================
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
+
+# ==============================================================================
+# ĐƯỜNG DẪN DỰ ÁN & GOOGLE DRIVE CACHE
+# ==============================================================================
+REPO_GITHUB_URL = "https://github.com/maidinhphuc1010/MotionControl.git"
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = Path(os.environ.get("HOTVER_MODELS_DIR", BASE_DIR / "models"))
 INPUTS_DIR = BASE_DIR / "inputs"
-OUTPUTS_DIR = BASE_DIR / "outputs"
+OUTPUTS_DIR = Path(os.environ.get("HOTVER_OUTPUTS_DIR", BASE_DIR / "outputs"))
 TEMP_DIR = BASE_DIR / "temp"
 THIRD_PARTY_DIR = BASE_DIR / "third_party"
 MIMICMOTION_REPO_DIR = THIRD_PARTY_DIR / "MimicMotion"
@@ -31,10 +38,16 @@ for _d in (MODELS_DIR, INPUTS_DIR, OUTPUTS_DIR, TEMP_DIR, THIRD_PARTY_DIR):
 SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 SUPPORTED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm"}
 MAX_IMAGE_SIZE_MB = 30
-MAX_VIDEO_SIZE_MB = 300
-MAX_VIDEO_DURATION_SEC = 60.0
+MAX_VIDEO_SIZE_MB = 500
+MAX_VIDEO_DURATION_SEC = 120.0
 MIN_VIDEO_DURATION_SEC = 0.5
+MIN_OUTPUT_DURATION_SEC = 10.0
+DEFAULT_OUTPUT_DURATION_SEC = 10.0
 MIN_IMAGE_DIM = 128
+
+# Phiên bản Python được hỗ trợ chính thức cho pipeline Colab
+SUPPORTED_PYTHON_MIN = (3, 10)
+SUPPORTED_PYTHON_MAX_EXCLUSIVE = (3, 13)  # Python 3.10 - 3.12 (3.13 chưa tương thích đầy đủ wheel)
 
 # ==============================================================================
 # CẤU HÌNH MODEL MÃ NGUỒN MỞ (CHỈ DÙNG REPO & CHECKPOINT THỰC TẾ)
@@ -50,6 +63,11 @@ MIMICMOTION_GITHUB_URL = "https://github.com/Tencent/MimicMotion.git"
 
 WAN_ANIMATE_HF_REPO = "Wan-AI/Wan2.2-Animate-14B"
 WAN_GITHUB_URL = "https://github.com/Wan-Video/Wan2.2.git"
+
+# Dung lượng ổ đĩa tối thiểu (GB) trước khi tải từng nhóm model
+MIN_DISK_GB_DWPOSE = 1.0
+MIN_DISK_GB_MIMICMOTION = 12.0
+MIN_DISK_GB_WAN = 38.0
 
 
 @dataclass(frozen=True)
@@ -98,7 +116,7 @@ ENGINE_SPECS: Dict[str, EngineSpec] = {
         guidance_range=(1.0, 5.0),
         default_motion_strength=0.05,
         motion_strength_range=(0.0, 0.3),
-        default_steps=25,
+        default_steps=18,
         steps_range=(10, 50),
         supported_native_resolutions=["480p", "576p"],
         max_chunk_frames_t4=32,
@@ -157,16 +175,16 @@ class GenerationPreset:
 PRESETS: Dict[str, GenerationPreset] = {
     "fast": GenerationPreset(
         key="fast",
-        label="FAST MODE — Nhanh & Tiết kiệm VRAM (Colab T4)",
-        description="Ưu tiên tốc độ và an toàn VRAM trên GPU Colab miễn phí (T4 15GB).",
+        label="FAST MODE — GPU T4 16GB (Mặc định 10s, 480p, 12 FPS)",
+        description="Ưu tiên ổn định và tiết kiệm VRAM trên GPU Colab T4 16GB (10 giây, 480p, 12 FPS, 16 steps, tắt upscale/nội suy).",
         native_resolution="480p",
         upscale_enabled=False,
         upscale_target="720p",
         fps=12,
         interpolate_enabled=False,
         interpolate_target_fps=24,
-        duration_sec=5,
-        inference_steps=15,
+        duration_sec=10,
+        inference_steps=16,
         guidance_scale=2.0,
         motion_strength=0.05,
         tile_size=16,
@@ -176,34 +194,34 @@ PRESETS: Dict[str, GenerationPreset] = {
     ),
     "balanced": GenerationPreset(
         key="balanced",
-        label="BALANCED MODE — Cân bằng chất lượng & tốc độ",
-        description="Giữ nhận diện nhân vật tốt và chuyển động ổn định trên T4/L4/V100.",
+        label="BALANCED MODE — Cân bằng chất lượng & tốc độ (10–30s)",
+        description="Cân bằng chất lượng nhận diện nhân vật và chuyển động ổn định (10–30 giây, 480p–576p, 16 FPS, 24 steps).",
         native_resolution="576p",
         upscale_enabled=False,
         upscale_target="720p",
         fps=16,
         interpolate_enabled=False,
         interpolate_target_fps=24,
-        duration_sec=10,
-        inference_steps=25,
+        duration_sec=15,
+        inference_steps=24,
         guidance_scale=2.0,
         motion_strength=0.05,
-        tile_size=32,
+        tile_size=24,
         tile_overlap=6,
         decode_chunk_size=4,
         min_vram_gb=14.0,
     ),
     "high_quality": GenerationPreset(
         key="high_quality",
-        label="HIGH QUALITY MODE — Chất lượng cao + Upscale & Nội suy FPS",
-        description="Tối đa chi tiết, chuyển động mượt mà với nội suy FPS và nâng cấp 1080p (khuyên dùng L4/A100).",
+        label="HIGH QUALITY MODE — Chất lượng cao 10–60s (Ưu tiên L4 / A100)",
+        description="Hỗ trợ 10–60 giây, nội suy 24–30 FPS và nâng cấp hậu kỳ 720p/1080p (ưu tiên GPU L4 24GB hoặc A100 40GB+).",
         native_resolution="576p",
         upscale_enabled=True,
         upscale_target="1080p",
         fps=16,
         interpolate_enabled=True,
         interpolate_target_fps=30,
-        duration_sec=15,
+        duration_sec=20,
         inference_steps=30,
         guidance_scale=2.5,
         motion_strength=0.04,
@@ -242,7 +260,15 @@ AVAILABLE_ASPECT_RATIOS = ["9:16", "16:9", "1:1"]
 AVAILABLE_NATIVE_RESOLUTIONS = ["480p", "576p", "720p"]
 AVAILABLE_UPSCALE_RESOLUTIONS = ["720p", "1080p"]
 AVAILABLE_FPS = [12, 16, 24, 30]
-AVAILABLE_DURATIONS = [5, 10, 15, 30]
+AVAILABLE_DURATIONS = [10, 15, 20, 30, 60]
+DURATION_UI_CHOICES = [
+    ("10 giây (Mặc định)", "10"),
+    ("15 giây", "15"),
+    ("20 giây", "20"),
+    ("30 giây", "30"),
+    ("60 giây", "60"),
+    ("Theo thời lượng video tham chiếu (>= 10s)", "match_ref"),
+]
 
 
 def get_resolution_dims(aspect_ratio: str, resolution_label: str) -> Tuple[int, int]:
@@ -262,17 +288,18 @@ class GenerationConfig:
     aspect_ratio: str = "9:16"
     native_resolution: str = "480p"
     fps: int = 12
-    duration_sec: int = 5
+    duration_sec: float = 10.0
+    use_reference_duration: bool = False
     seed: int = -1
     motion_strength: float = 0.05
-    inference_steps: int = 15
+    inference_steps: int = 16
     guidance_scale: float = 2.0
     keep_audio: bool = True
     interpolate_fps: bool = False
     target_fps: int = 24
     upscale_enabled: bool = False
     upscale_resolution: str = "720p"
-    hf_token: Optional[str] = None
+    hf_token: Optional[str] = field(default=None, repr=False)
     tile_size: int = 16
     tile_overlap: int = 4
     decode_chunk_size: int = 4

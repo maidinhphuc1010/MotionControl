@@ -1,72 +1,131 @@
 """
 HOTVER MOTION CONTROL - Gradio Web Interface (100% Tiếng Việt)
-Giao diện Dark Mode chuyên nghiệp với điểm nhấn xanh tím gradient,
-tích hợp trực tiếp pipeline AI inference thực tế và hệ thống quản lý tác vụ.
+Giữ nguyên giao diện Dark Mode xanh tím gradient, sửa lỗi NoneType HF Token,
+bảo vệ mọi callback không làm crash server (tránh HTTP 404), tương thích Gradio 5.x & 6.x,
+bổ sung nút Kiểm tra sức khỏe hệ thống & sao chép báo cáo lỗi ẩn token.
 """
 
 from __future__ import annotations
 
+import inspect
 import time
 from pathlib import Path
-from typing import Any, Generator, Optional, Tuple
+from typing import Any, Dict, Generator, Optional, Tuple
 
 import gradio as gr
 
 from config import (
     AVAILABLE_ASPECT_RATIOS,
-    AVAILABLE_DURATIONS,
     AVAILABLE_FPS,
     AVAILABLE_UPSCALE_RESOLUTIONS,
+    DEFAULT_OUTPUT_DURATION_SEC,
+    DURATION_UI_CHOICES,
     ENGINE_SPECS,
     GenerationConfig,
     PRESETS,
 )
+from core.health_check import run_system_health_check
 from core.task_manager import TaskManager
+from utils.logger import get_logger, redact_secrets
 from utils.system_info import format_status_bar_html
 
+logger = get_logger("ui.interface")
 _STYLE_PATH = Path(__file__).resolve().parent / "style.css"
 
 
-def _render_progress_html(percent: float, status: str, stage: str, elapsed_sec: float) -> str:
+def sanitize_hf_token(raw_token: Optional[str]) -> Optional[str]:
+    """Xử lý an toàn đối với None, chuỗi rỗng hoặc khoảng trắng cho Hugging Face Token."""
+    if raw_token is None:
+        return None
+    cleaned = str(raw_token).strip()
+    return cleaned or None
+
+
+def _safe_int(val: Any, default: int) -> int:
+    try:
+        return int(val) if val is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float) -> float:
+    try:
+        return float(val) if val is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _render_progress_html(percent: float, status: str, stage: str, elapsed_sec: float, vram_gb: float = 0.0) -> str:
     pct = max(0, min(100, int(round(percent))))
+    vram_part = f" &bull; VRAM: {vram_gb:.1f} GB" if vram_gb > 0 else ""
+    safe_stage = redact_secrets(stage)
     return f"""
     <div class="hmc-progress-wrap">
       <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.88rem;">
         <span><b>Trạng thái:</b> {status}</span>
-        <span><b>{pct}%</b> &bull; Thời gian: {elapsed_sec:.1f}s</span>
+        <span><b>{pct}%</b> &bull; Thời gian: {elapsed_sec:.1f}s{vram_part}</span>
       </div>
       <div class="hmc-progress-track">
         <div class="hmc-progress-fill" style="width:{pct}%;"></div>
       </div>
-      <div style="margin-top:8px;font-size:0.84rem;color:#cbd5e1;">{stage}</div>
+      <div style="margin-top:8px;font-size:0.84rem;color:#cbd5e1;">{safe_stage}</div>
     </div>
     """
 
 
+def get_ui_launch_extras() -> Dict[str, Any]:
+    """Trả về css/theme để truyền cho launch() nếu phiên bản Gradio (6.x) không nhận chúng ở Blocks()."""
+    css_text = _STYLE_PATH.read_text(encoding="utf-8") if _STYLE_PATH.exists() else ""
+    theme = gr.themes.Base(primary_hue="indigo", secondary_hue="purple", neutral_hue="slate")
+    blocks_params = set(inspect.signature(gr.Blocks.__init__).parameters.keys())
+    extras: Dict[str, Any] = {}
+    if "css" not in blocks_params:
+        extras["css"] = css_text
+    if "theme" not in blocks_params:
+        extras["theme"] = theme
+    return extras
+
+
 def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
-    """Khởi tạo ứng dụng Gradio HOTVER MOTION CONTROL."""
+    """Khởi tạo ứng dụng Gradio HOTVER MOTION CONTROL (tương thích Gradio 5.x & 6.x)."""
     tm = task_manager or TaskManager()
     css_text = _STYLE_PATH.read_text(encoding="utf-8") if _STYLE_PATH.exists() else ""
+    theme = gr.themes.Base(primary_hue="indigo", secondary_hue="purple", neutral_hue="slate")
 
     engine_choices = [(spec.name, eid) for eid, spec in ENGINE_SPECS.items()]
     preset_choices = [(p.label, p.key) for p in PRESETS.values()]
 
     def _status_html() -> str:
-        return format_status_bar_html(
-            model_status=tm.engine.model_status,
-            system_status=tm.get_system_status_label(),
-        )
+        try:
+            return format_status_bar_html(
+                model_status=tm.engine.model_status,
+                system_status=tm.get_system_status_label(),
+            )
+        except Exception as exc:
+            logger.warning("Lỗi cập nhật thanh trạng thái: %s", exc)
+            return "<div class='hmc-status-bar'>Không thể đọc thông số hệ thống tạm thời.</div>"
+
+    def _run_health_check_ui(hf_token: Optional[str]) -> str:
+        try:
+            report = run_system_health_check(
+                check_remote_hf=False,
+                hf_token=sanitize_hf_token(hf_token),
+                require_gpu=True,
+            )
+            return report.to_markdown()
+        except Exception as exc:
+            return f"❌ Lỗi khi chạy kiểm tra hệ thống: {redact_secrets(str(exc))}"
 
     def _on_preset_change(preset_key: str, engine_id: str):
-        p = PRESETS.get(preset_key, PRESETS["fast"])
-        spec = ENGINE_SPECS.get(engine_id, ENGINE_SPECS["mimicmotion"])
+        p = PRESETS.get(preset_key or "fast", PRESETS["fast"])
+        spec = ENGINE_SPECS.get(engine_id or "mimicmotion", ENGINE_SPECS["mimicmotion"])
         native_res = p.native_resolution
         if native_res not in spec.supported_native_resolutions:
             native_res = spec.supported_native_resolutions[0]
         return (
             gr.update(value=native_res),
             gr.update(value=p.fps),
-            gr.update(value=p.duration_sec),
+            gr.update(value=str(p.duration_sec)),
             gr.update(value=p.inference_steps),
             gr.update(value=p.guidance_scale),
             gr.update(value=p.motion_strength),
@@ -78,7 +137,7 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
         )
 
     def _on_engine_change(engine_id: str):
-        spec = ENGINE_SPECS.get(engine_id, ENGINE_SPECS["mimicmotion"])
+        spec = ENGINE_SPECS.get(engine_id or "mimicmotion", ENGINE_SPECS["mimicmotion"])
         info_md = (
             f"**{spec.name}**  \n"
             f"{spec.description}  \n"
@@ -115,140 +174,191 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
         video_path: Optional[str],
         aspect_ratio: str,
         native_resolution: str,
-        fps: int,
-        duration_sec: int,
+        fps: Any,
+        duration_sec: Any,
     ):
         if not image_path or not video_path:
             return None, "⚠️ Vui lòng tải lên cả ảnh nhân vật và video chuyển động mẫu trước khi xem trước Pose."
         try:
+            dur_preview = 10 if str(duration_sec) == "match_ref" else min(_safe_int(duration_sec, 10), 10)
             preview_path = tm.engine.preview_pose_skeleton(
                 image_path=image_path,
                 video_path=video_path,
-                aspect_ratio=aspect_ratio,
-                native_resolution=native_resolution,
-                fps=int(fps),
-                duration_sec=int(min(duration_sec, 10)),
+                aspect_ratio=aspect_ratio or "9:16",
+                native_resolution=native_resolution or "480p",
+                fps=_safe_int(fps, 12),
+                duration_sec=dur_preview,
             )
             return str(preview_path), "✅ Đã trích xuất Pose Skeleton thành công! Bạn có thể kiểm tra chuyển động trước khi tạo video."
         except Exception as exc:
-            return None, f"❌ Lỗi trích xuất Pose: {exc}"
+            return None, f"❌ Lỗi trích xuất Pose: {redact_secrets(str(exc))}"
 
     def _submit_and_stream(
         image_path: Optional[str],
         video_path: Optional[str],
-        engine_id: str,
-        preset_key: str,
-        aspect_ratio: str,
-        native_resolution: str,
-        fps: int,
-        duration_sec: int,
-        seed: int,
-        motion_strength: float,
-        inference_steps: int,
-        guidance_scale: float,
-        keep_audio: bool,
-        interpolate_fps: bool,
-        target_fps: int,
-        upscale_enabled: bool,
-        upscale_resolution: str,
-        hf_token: str,
+        engine_id: Optional[str],
+        preset_key: Optional[str],
+        aspect_ratio: Optional[str],
+        native_resolution: Optional[str],
+        fps: Any,
+        duration_sec: Any,
+        seed: Any,
+        motion_strength: Any,
+        inference_steps: Any,
+        guidance_scale: Any,
+        keep_audio: Any,
+        interpolate_fps: Any,
+        target_fps: Any,
+        upscale_enabled: Any,
+        upscale_resolution: Optional[str],
+        hf_token: Optional[str],
     ) -> Generator[Tuple[Any, ...], None, None]:
-        preset = PRESETS.get(preset_key, PRESETS["fast"])
-        cfg = GenerationConfig(
-            image_path=image_path or "",
-            video_path=video_path or "",
-            engine_id=engine_id,
-            preset_key=preset_key,
-            aspect_ratio=aspect_ratio,
-            native_resolution=native_resolution,
-            fps=int(fps),
-            duration_sec=int(duration_sec),
-            seed=int(seed),
-            motion_strength=float(motion_strength),
-            inference_steps=int(inference_steps),
-            guidance_scale=float(guidance_scale),
-            keep_audio=bool(keep_audio),
-            interpolate_fps=bool(interpolate_fps),
-            target_fps=int(target_fps),
-            upscale_enabled=bool(upscale_enabled),
-            upscale_resolution=upscale_resolution,
-            hf_token=hf_token.strip() or None,
-            tile_size=preset.tile_size,
-            tile_overlap=preset.tile_overlap,
-            decode_chunk_size=preset.decode_chunk_size,
-        )
-
-        record = tm.submit(cfg)
-        while True:
-            t = tm.get_task(record.task_id)
-            if t is None:
-                break
-
-            progress_html = _render_progress_html(
-                percent=t.progress * 100.0,
-                status=f"Tác vụ #{t.task_id} — {t.status}",
-                stage=t.stage_message,
-                elapsed_sec=t.live_elapsed_sec(),
+        try:
+            preset = PRESETS.get(preset_key or "fast", PRESETS["fast"])
+            use_ref_dur = str(duration_sec or "") == "match_ref"
+            parsed_dur = float(preset.duration_sec) if use_ref_dur else _safe_float(duration_sec, float(DEFAULT_OUTPUT_DURATION_SEC))
+            cfg = GenerationConfig(
+                image_path=image_path or "",
+                video_path=video_path or "",
+                engine_id=engine_id or "mimicmotion",
+                preset_key=preset.key,
+                aspect_ratio=aspect_ratio or "9:16",
+                native_resolution=native_resolution or preset.native_resolution,
+                fps=_safe_int(fps, preset.fps),
+                duration_sec=parsed_dur,
+                use_reference_duration=use_ref_dur,
+                seed=_safe_int(seed, -1),
+                motion_strength=_safe_float(motion_strength, preset.motion_strength),
+                inference_steps=_safe_int(inference_steps, preset.inference_steps),
+                guidance_scale=_safe_float(guidance_scale, preset.guidance_scale),
+                keep_audio=bool(keep_audio),
+                interpolate_fps=bool(interpolate_fps),
+                target_fps=_safe_int(target_fps, preset.interpolate_target_fps),
+                upscale_enabled=bool(upscale_enabled),
+                upscale_resolution=upscale_resolution or preset.upscale_target,
+                hf_token=sanitize_hf_token(hf_token),
+                tile_size=preset.tile_size,
+                tile_overlap=preset.tile_overlap,
+                decode_chunk_size=preset.decode_chunk_size,
             )
-            status_bar = _status_html()
-            history_rows = tm.get_history_rows()
-            completed_choices = tm.get_completed_choices()
 
-            if t.is_terminal:
-                out_video = str(t.result.output_video_path) if (t.result and t.result.output_video_path.exists()) else None
-                pose_vid = str(t.result.pose_preview_path) if (t.result and t.result.pose_preview_path and t.result.pose_preview_path.exists()) else None
-                detail_msg = (
-                    f"✅ Hoàn tất tác vụ #{t.task_id} | Seed: {t.result.seed_used} | {t.result.notes}"
-                    if t.status == "Hoàn thành" and t.result
-                    else (f"⚠️ {t.stage_message}" if t.status == "Đã hủy" else f"❌ Thất bại:\n{t.error_message}")
+            record = tm.submit(cfg)
+            while True:
+                t = tm.get_task(record.task_id)
+                if t is None:
+                    break
+
+                progress_html = _render_progress_html(
+                    percent=t.progress * 100.0,
+                    status=f"Tác vụ #{t.task_id} — {t.status}",
+                    stage=t.stage_message,
+                    elapsed_sec=t.live_elapsed_sec(),
+                    vram_gb=t.vram_used_gb,
                 )
+                status_bar = _status_html()
+                history_rows = tm.get_history_rows()
+                completed_choices = tm.get_completed_choices()
+
+                if t.is_terminal:
+                    out_video = (
+                        str(t.result.output_video_path)
+                        if (t.result and t.result.output_video_path.exists())
+                        else None
+                    )
+                    pose_vid = (
+                        str(t.result.pose_preview_path)
+                        if (t.result and t.result.pose_preview_path and t.result.pose_preview_path.exists())
+                        else None
+                    )
+                    if t.status == "Hoàn thành" and t.result:
+                        detail_msg = (
+                            f"✅ Hoàn tất tác vụ #{t.task_id} | Thời lượng thực tế: {t.result.actual_duration_sec:.2f}s | "
+                            f"Frames: {t.result.frames_generated} | Seed: {t.result.seed_used} | {t.result.notes}"
+                        )
+                        err_report = ""
+                    elif t.status == "Đã hủy":
+                        detail_msg = f"⚠️ {t.stage_message}"
+                        err_report = ""
+                    else:
+                        detail_msg = f"❌ Thất bại [{t.error_code}]:\n{t.error_message}"
+                        err_report = t.error_report
+
+                    yield (
+                        out_video,
+                        out_video,
+                        pose_vid,
+                        progress_html,
+                        detail_msg,
+                        err_report,
+                        status_bar,
+                        history_rows,
+                        gr.update(
+                            choices=completed_choices,
+                            value=completed_choices[0] if completed_choices else None,
+                        ),
+                        t.task_id,
+                    )
+                    break
+
                 yield (
-                    out_video,
-                    out_video,
-                    pose_vid,
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
                     progress_html,
-                    detail_msg,
+                    f"⏳ Đang thực thi tác vụ #{t.task_id}: {t.stage_message}",
+                    gr.update(),
                     status_bar,
                     history_rows,
-                    gr.update(choices=completed_choices, value=completed_choices[0] if completed_choices else None),
+                    gr.update(choices=completed_choices),
                     t.task_id,
                 )
-                break
-
+                time.sleep(0.6)
+        except Exception as exc:
+            safe_err = redact_secrets(str(exc))
+            logger.exception("Lỗi callback Gradio _submit_and_stream: %s", safe_err)
             yield (
+                None,
+                None,
+                None,
+                _render_progress_html(0, "Lỗi giao diện", safe_err, 0.0),
+                f"❌ Lỗi xử lý yêu cầu: {safe_err}",
+                f"Callback Error: {safe_err}",
+                _status_html(),
+                tm.get_history_rows(),
                 gr.update(),
-                gr.update(),
-                gr.update(),
-                progress_html,
-                f"⏳ Đang thực thi tác vụ #{t.task_id}...",
-                status_bar,
-                history_rows,
-                gr.update(choices=completed_choices),
-                t.task_id,
+                "",
             )
-            time.sleep(0.6)
 
-    def _cancel_current(active_task_id: str):
-        msg = tm.cancel_task(active_task_id or None)
-        return msg, _status_html(), tm.get_history_rows()
+    def _cancel_current(active_task_id: Optional[str]):
+        try:
+            msg = tm.cancel_task(active_task_id or None)
+            return msg, _status_html(), tm.get_history_rows()
+        except Exception as exc:
+            return f"❌ Không thể hủy tác vụ: {redact_secrets(str(exc))}", _status_html(), tm.get_history_rows()
 
     def _load_history_video(choice_label: Optional[str]):
-        if not choice_label:
-            return None, None, "Chưa chọn video từ lịch sử."
-        path = tm.get_video_by_choice_label(choice_label)
-        if path is None:
-            return None, None, "File video không còn tồn tại trong phiên."
-        return str(path), str(path), f"Đã nạp lại video từ lịch sử: {choice_label}"
+        try:
+            if not choice_label:
+                return None, None, "Chưa chọn video từ lịch sử."
+            path = tm.get_video_by_choice_label(choice_label)
+            if path is None:
+                return None, None, "File video không còn tồn tại trong phiên."
+            return str(path), str(path), f"Đã nạp lại video từ lịch sử: {choice_label}"
+        except Exception as exc:
+            return None, None, f"❌ Lỗi nạp lại lịch sử: {redact_secrets(str(exc))}"
 
-    with gr.Blocks(
-        title="HOTVER MOTION CONTROL",
-        css=css_text,
-        theme=gr.themes.Base(
-            primary_hue="indigo",
-            secondary_hue="purple",
-            neutral_hue="slate",
-        ),
-    ) as demo:
+    # Tương thích Gradio 5.x (Blocks nhận css/theme) và Gradio 6.x (launch nhận css/theme)
+    blocks_params = set(inspect.signature(gr.Blocks.__init__).parameters.keys())
+    blocks_kwargs: Dict[str, Any] = {"title": "HOTVER MOTION CONTROL"}
+    if "css" in blocks_params:
+        blocks_kwargs["css"] = css_text
+    if "theme" in blocks_params:
+        blocks_kwargs["theme"] = theme
+
+    tb_params = set(inspect.signature(gr.Textbox.__init__).parameters.keys())
+    copy_btn_kwargs = {"show_copy_button": True} if "show_copy_button" in tb_params else {}
+
+    with gr.Blocks(**blocks_kwargs) as demo:
         active_task_state = gr.State(value="")
 
         # Header
@@ -273,7 +383,15 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
         with gr.Row():
             status_bar_html = gr.HTML(value=_status_html())
         with gr.Row():
-            refresh_status_btn = gr.Button("🔄 Cập nhật trạng thái GPU / Hệ thống", elem_classes=["hmc-secondary-btn"], scale=0)
+            refresh_status_btn = gr.Button(
+                "🔄 Cập nhật trạng thái GPU / Hệ thống", elem_classes=["hmc-secondary-btn"], scale=0
+            )
+            health_check_btn = gr.Button(
+                "🩺 Kiểm tra sức khỏe hệ thống", elem_classes=["hmc-secondary-btn"], scale=0
+            )
+
+        with gr.Accordion("Báo cáo kiểm tra hệ thống (System Health Check)", open=False):
+            health_md = gr.Markdown("Nhấn nút **🩺 Kiểm tra sức khỏe hệ thống** để kiểm tra toàn bộ dependency, GPU, FFmpeg và model.")
 
         # Bố cục 2 cột chính
         with gr.Row(equal_height=False):
@@ -339,9 +457,10 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
                             value=12,
                         )
                         duration_dd = gr.Dropdown(
-                            label="Thời lượng tối đa (giây)",
-                            choices=AVAILABLE_DURATIONS,
-                            value=5,
+                            label="Thời lượng video (tối thiểu 10 giây)",
+                            choices=DURATION_UI_CHOICES,
+                            value="10",
+                            info="Ưu tiên TikTok / Shorts / Reels (10s–60s). Video mẫu ngắn hơn yêu cầu sẽ báo lỗi thay vì tự lặp.",
                         )
 
                     with gr.Row():
@@ -350,7 +469,7 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
                             minimum=10,
                             maximum=50,
                             step=1,
-                            value=15,
+                            value=16,
                         )
                         guidance_slider = gr.Slider(
                             label="Guidance Scale",
@@ -403,9 +522,10 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
                         )
 
                     hf_token_box = gr.Textbox(
-                        label="Hugging Face Token (cần cho base model SVD XT 1.1 nếu chưa đặt HF_TOKEN)",
+                        label="Hugging Face Token (tùy chọn — bỏ trống nếu đã cài HF_TOKEN hoặc model đã có trong cache)",
                         placeholder="hf_xxxxxxxxxxxxxxxxxxxxxxxxx",
                         type="password",
+                        value="",
                     )
 
                 with gr.Row():
@@ -432,6 +552,14 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
                     lines=4,
                     interactive=False,
                 )
+
+                with gr.Accordion("📋 Báo cáo lỗi chi tiết (đã ẩn Token — nhấn để sao chép)", open=False):
+                    error_report_box = gr.Textbox(
+                        label="Báo cáo chẩn đoán lỗi",
+                        lines=7,
+                        interactive=False,
+                        **copy_btn_kwargs,
+                    )
 
                 with gr.Row():
                     download_file = gr.File(label="Tải video MP4")
@@ -461,6 +589,7 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
 
         # ==================== KẾT NỐI SỰ KIỆN ====================
         refresh_status_btn.click(fn=_status_html, inputs=[], outputs=[status_bar_html])
+        health_check_btn.click(fn=_run_health_check_ui, inputs=[hf_token_box], outputs=[health_md])
 
         preset_radio.change(
             fn=_on_preset_change,
@@ -524,6 +653,7 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
             pose_preview_video,
             progress_html_box,
             result_log_box,
+            error_report_box,
             status_bar_html,
             history_table,
             history_selector,
