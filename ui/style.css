@@ -1,0 +1,186 @@
+/* ============================================================================
+   HOTVER MOTION CONTROL — Modern Dark Mode Theme (Blue-Purple Gradient)
+   Responsive Desktop & Mobile
+   ============================================================================ */
+
+:root {
+  --hmc-bg-primary: #090b10;
+  --hmc-bg-card: #121520;
+  --hmc-bg-card-alt: #171b29;
+  --hmc-border: #262c42;
+  --hmc-text-main: #f1f5f9;
+  --hmc-text-muted: #94a3b8;
+  --hmc-gradient: linear-gradient(135deg, #4f46e5 0%, #7c3aed 55%, #2563eb 100%);
+  --hmc-gradient-hover: linear-gradient(135deg, #6366f1 0%, #8b5cf6 55%, #3b82f6 100%);
+}
+
+body, .gradio-container {
+  background: var(--hmc-bg-primary) !important;
+  color: var(--hmc-text-main) !important;
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif !important;
+}
+
+/* Header Banner */
+.hmc-header {
+  background: radial-gradient(circle at top right, rgba(124, 58, 237, 0.22), transparent 55%),
+              linear-gradient(180deg, #121523 0%, #0b0d14 100%);
+  border: 1px solid var(--hmc-border);
+  border-radius: 16px;
+  padding: 20px 24px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hmc-brand-title {
+  font-size: 1.65rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  background: linear-gradient(90deg, #818cf8, #c084fc, #38bdf8);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  margin: 0;
+}
+
+.hmc-brand-sub {
+  color: var(--hmc-text-muted);
+  font-size: 0.9rem;
+  margin-top: 4px;
+}
+
+.hmc-pill {
+  display: inline-block;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(129, 140, 248, 0.4);
+  color: #c7d2fe;
+}
+
+/* System Status Bar */
+.hmc-status-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 10px;
+  background: var(--hmc-bg-card);
+  border: 1px solid var(--hmc-border);
+  border-radius: 14px;
+  padding: 12px 16px;
+  margin-bottom: 10px;
+}
+
+.hmc-stat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hmc-stat-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--hmc-text-muted);
+}
+
+.hmc-stat-value {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--hmc-text-main);
+  word-break: break-word;
+}
+
+.badge-ok { color: #34d399 !important; }
+.badge-warn { color: #fbbf24 !important; }
+.badge-active { color: #a78bfa !important; }
+
+/* Panels & Cards */
+.hmc-panel {
+  background: var(--hmc-bg-card) !important;
+  border: 1px solid var(--hmc-border) !important;
+  border-radius: 16px !important;
+  padding: 16px !important;
+}
+
+.hmc-section-title {
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: #e2e8f0;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hmc-border);
+}
+
+/* Primary Gradient Button */
+button.hmc-primary-btn {
+  background: var(--hmc-gradient) !important;
+  border: none !important;
+  color: #ffffff !important;
+  font-weight: 700 !important;
+  font-size: 1rem !important;
+  padding: 12px 20px !important;
+  border-radius: 12px !important;
+  box-shadow: 0 8px 24px rgba(99, 102, 241, 0.32) !important;
+  transition: transform 0.15s ease, box-shadow 0.15s ease !important;
+}
+
+button.hmc-primary-btn:hover {
+  background: var(--hmc-gradient-hover) !important;
+  transform: translateY(-1px);
+  box-shadow: 0 10px 28px rgba(124, 58, 237, 0.42) !important;
+}
+
+button.hmc-secondary-btn {
+  background: var(--hmc-bg-card-alt) !important;
+  border: 1px solid var(--hmc-border) !important;
+  color: #e2e8f0 !important;
+  border-radius: 10px !important;
+}
+
+button.hmc-danger-btn {
+  background: rgba(239, 68, 68, 0.14) !important;
+  border: 1px solid rgba(239, 68, 68, 0.45) !important;
+  color: #fca5a5 !important;
+  border-radius: 10px !important;
+}
+
+/* Progress Box */
+.hmc-progress-wrap {
+  background: var(--hmc-bg-card-alt);
+  border: 1px solid var(--hmc-border);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.hmc-progress-track {
+  width: 100%;
+  height: 10px;
+  background: #1f2437;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 8px;
+}
+
+.hmc-progress-fill {
+  height: 100%;
+  background: var(--hmc-gradient);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+/* Responsive mobile tweaks */
+@media (max-width: 768px) {
+  .hmc-header {
+    padding: 14px 16px;
+  }
+  .hmc-brand-title {
+    font-size: 1.3rem;
+  }
+  .hmc-status-bar {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
