@@ -234,10 +234,15 @@ def run_system_health_check(
     mm_ok = loader.is_mimicmotion_ckpt_ready()
     svd_ok = loader.is_svd_ready()
 
-    resolved_token = loader.resolve_hf_token(hf_token)
+    resolved_token, token_source = loader.get_hf_token_with_source(hf_token)
     if resolved_token:
         report.items.append(
-            HealthCheckItem("Hugging Face Token", "PASS", "Đã cấu hình Token hợp lệ (ẩn vì bảo mật).", required=False)
+            HealthCheckItem(
+                "Hugging Face Token",
+                "PASS",
+                f"Đã tự động nhận từ {token_source} (ẩn giá trị vì bảo mật).",
+                required=False,
+            )
         )
     elif svd_ok:
         report.items.append(

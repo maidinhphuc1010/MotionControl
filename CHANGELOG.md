@@ -2,6 +2,15 @@
 
 Tất cả các lỗi thực tế trên Google Colab và cải tiến ổn định đã được khắc phục trong phiên bản này.
 
+## [v2.1.1] — Tự động lấy Hugging Face Token (Ưu tiên Google Colab Secrets)
+
+- **Thứ tự ưu tiên lấy `HF_TOKEN` tự động (`core/model_loader.py`, `app.py`, `core/health_check.py`, `ui/interface.py`, `Hotver_Motion_Control.ipynb`):**
+  1. Tự động đọc `HF_TOKEN` từ **Google Colab Secrets** (`google.colab.userdata.get("HF_TOKEN")`) và đồng bộ vào tiến trình hiện tại (chỉ trong RAM, không ghi file).
+  2. Fallback sang biến môi trường `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`.
+  3. Chỉ yêu cầu nhập thủ công khi cả 2 nguồn trên đều trống **và** model chưa đầy đủ trong cache.
+- Không yêu cầu nhập lại Token trên giao diện Gradio; hiển thị trạng thái nguồn Token an toàn (ẩn hoàn toàn giá trị).
+- Luôn đặt `HF_HUB_DISABLE_XET=1` trước khi import `huggingface_hub`.
+
 ## [v2.1.0] — Thời lượng Video tối thiểu 10s (10s–60s) & Tối ưu Sliding Window cho GPU T4 16GB
 
 - **Thời lượng video chuẩn TikTok / Shorts / Reels / KOL Affiliate (`config.py`, `ui/interface.py`):**

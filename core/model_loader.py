@@ -99,23 +99,51 @@ class ModelLoader:
             )
 
     @staticmethod
-    def resolve_hf_token(ui_token: Optional[str] = None) -> Optional[str]:
-        """Lấy HF Token an toàn theo thứ tự ưu tiên: UI -> HF_TOKEN -> HUGGING_FACE_HUB_TOKEN -> Colab Secrets."""
-        token = (ui_token or "").strip()
-        if token:
-            return token
-        env_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
-        if env_token:
-            return env_token
+    def _read_colab_secret(secret_name: str = "HF_TOKEN") -> Optional[str]:
+        """Đọc secret an toàn từ Google Colab Secrets (userdata) nếu đang chạy trên Colab."""
         try:
             from google.colab import userdata  # type: ignore
 
-            secret = (userdata.get("HF_TOKEN") or "").strip()
-            if secret:
-                return secret
+            val = userdata.get(secret_name)
+            cleaned = (val or "").strip()
+            return cleaned or None
         except Exception:
-            pass
-        return None
+            return None
+
+    @classmethod
+    def get_hf_token_with_source(
+        cls,
+        ui_token: Optional[str] = None,
+        sync_env: bool = True,
+    ) -> Tuple[Optional[str], str]:
+        """
+        Tự động lấy Hugging Face Token theo thứ tự ưu tiên:
+        1. Token người dùng chủ động nhập ghi đè trên giao diện (nếu có)
+        2. Google Colab Secrets (`HF_TOKEN`)
+        3. Biến môi trường (`HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`)
+        Trả về (token, nguồn_mô_tả_an_toàn). Không bao giờ trả token vào chuỗi nguồn.
+        """
+        explicit = (ui_token or "").strip()
+        if explicit:
+            return explicit, "Giao diện Gradio (ghi đè)"
+
+        colab_secret = cls._read_colab_secret("HF_TOKEN")
+        if colab_secret:
+            if sync_env:
+                os.environ["HF_TOKEN"] = colab_secret
+            return colab_secret, "Google Colab Secrets (HF_TOKEN)"
+
+        env_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+        if env_token:
+            return env_token, "Biến môi trường (HF_TOKEN)"
+
+        return None, "Chưa cấu hình"
+
+    @classmethod
+    def resolve_hf_token(cls, ui_token: Optional[str] = None, sync_env: bool = True) -> Optional[str]:
+        """Lấy HF Token tự động (Colab Secrets -> Biến môi trường -> UI override)."""
+        token, _ = cls.get_hf_token_with_source(ui_token=ui_token, sync_env=sync_env)
+        return token
 
     @staticmethod
     def _classify_hf_error(exc: Exception, repo_id: str) -> Tuple[bool, str]:

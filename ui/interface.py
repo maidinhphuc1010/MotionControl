@@ -521,9 +521,18 @@ def build_interface(task_manager: Optional[TaskManager] = None) -> gr.Blocks:
                             value="720p",
                         )
 
+                    _auto_tok, _auto_src = tm.engine.model_loader.get_hf_token_with_source(sync_env=True)
+                    if tm.engine.model_loader.is_svd_ready():
+                        _tok_info = "✅ Model đã đầy đủ trong cache — không cần nhập Hugging Face Token."
+                    elif _auto_tok:
+                        _tok_info = f"✅ Đã tự động lấy HF_TOKEN từ {_auto_src} — không cần nhập lại."
+                    else:
+                        _tok_info = "ℹ️ Chưa có HF_TOKEN trong Colab Secrets / môi trường. Chỉ cần nhập khi tải lần đầu SVD XT 1.1."
+
                     hf_token_box = gr.Textbox(
-                        label="Hugging Face Token (tùy chọn — bỏ trống nếu đã cài HF_TOKEN hoặc model đã có trong cache)",
-                        placeholder="hf_xxxxxxxxxxxxxxxxxxxxxxxxx",
+                        label="Hugging Face Token (tùy chọn — tự động lấy từ Colab Secrets / HF_TOKEN)",
+                        placeholder="Bỏ trống để tự động dùng Colab Secrets / HF_TOKEN...",
+                        info=_tok_info,
                         type="password",
                         value="",
                     )

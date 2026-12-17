@@ -94,6 +94,13 @@ def launch_app(
     # Đóng server cũ nếu đang chạy trong cùng kernel Colab
     stop_server()
 
+    # Tự động nạp HF_TOKEN từ Colab Secrets vào môi trường tiến trình (nếu có, không log token)
+    from core.model_loader import ModelLoader
+
+    _tok, _src = ModelLoader.get_hf_token_with_source(sync_env=True)
+    if _tok:
+        logger.info("Đã tự động nhận diện Hugging Face Token từ: %s", _src)
+
     if not skip_health_check:
         report = run_system_health_check(check_remote_hf=False, require_gpu=False)
         logger.info("\n%s", report.to_console_text())

@@ -39,9 +39,14 @@
 
 1. Mở [Hotver_Motion_Control.ipynb](Hotver_Motion_Control.ipynb) trên **Google Colab**.
 2. Chọn **Runtime → Change runtime type → T4 GPU** và đảm bảo chọn **Python 3.12** (không dùng Python 3.13).
-3. Nếu tải lần đầu base model `stabilityai/stable-video-diffusion-img2vid-xt-1-1`:
+3. **Thiết lập `HF_TOKEN` một lần duy nhất trên Google Colab Secrets (tự động đăng nhập cho mọi phiên sau):**
    - Truy cập `https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt-1-1` và nhấn **Agree and access**.
-   - Tạo Access Token (quyền *Read*) tại `https://huggingface.co/settings/tokens` (khuyên lưu vào **Colab Secrets** với tên `HF_TOKEN`).
+   - Tạo Access Token (quyền *Read*) tại `https://huggingface.co/settings/tokens`.
+   - Trên Google Colab, nhấn biểu tượng chìa khóa **🔑 (Secrets)** ở thanh bên trái → **Add new secret** → Name: `HF_TOKEN`, Value: `<token của bạn>` → bật **Notebook access**.
+   - **Thứ tự ưu tiên lấy Token tự động của hệ thống:**
+     1. **Google Colab Secrets (`HF_TOKEN`)** — ưu tiên cao nhất.
+     2. **Biến môi trường (`HF_TOKEN`)** nếu chạy ngoài Colab.
+     3. **Nhập thủ công** chỉ khi chưa có Token ở 2 nguồn trên **và** model chưa đầy đủ trong cache. Nếu model đã đầy đủ trong Google Drive/cache, không cần nhập Token. Không bắt buộc nhập lại Token trên giao diện Gradio.
 4. Chạy tuần tự 7 cell trong notebook:
    - **CELL 1:** Kiểm tra Python, GPU, CUDA, RAM & VRAM.
    - **CELL 2:** *(Tùy chọn)* Kết nối Google Drive để lưu model vĩnh viễn tại `/content/drive/MyDrive/HOTVER_MOTION_CONTROL_MODELS/` (`dwpose/`, `mimicmotion/`, `svd_xt_1_1/`, `cache/`, `manifest.json`) và lưu video kết quả tại `HOTVER_MOTION_CONTROL_OUTPUTS/`.

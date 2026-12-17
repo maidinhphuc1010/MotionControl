@@ -90,9 +90,24 @@ class TestHotverRegressionSuite(unittest.TestCase):
             self.assertIsNone(cleaned)
 
         with patch.dict(os.environ, {}, clear=True):
-            self.assertIsNone(ModelLoader.resolve_hf_token(None))
-            self.assertIsNone(ModelLoader.resolve_hf_token("   "))
-            self.assertEqual(ModelLoader.resolve_hf_token("  hf_TestToken123456  "), "hf_TestToken123456")
+            with patch.object(ModelLoader, "_read_colab_secret", return_value=None):
+                self.assertIsNone(ModelLoader.resolve_hf_token(None))
+                self.assertIsNone(ModelLoader.resolve_hf_token("   "))
+                self.assertEqual(ModelLoader.resolve_hf_token("  hf_TestToken123456  "), "hf_TestToken123456")
+
+        # Kiểm tra thứ tự ưu tiên: Colab Secrets > biến môi trường HF_TOKEN
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_EnvToken111111"}, clear=True):
+            with patch.object(ModelLoader, "_read_colab_secret", return_value="hf_ColabSecret999999"):
+                tok, src = ModelLoader.get_hf_token_with_source(ui_token=None, sync_env=True)
+                self.assertEqual(tok, "hf_ColabSecret999999")
+                self.assertIn("Colab Secrets", src)
+                self.assertEqual(os.environ.get("HF_TOKEN"), "hf_ColabSecret999999")
+
+            with patch.object(ModelLoader, "_read_colab_secret", return_value=None):
+                os.environ["HF_TOKEN"] = "hf_EnvToken111111"
+                tok2, src2 = ModelLoader.get_hf_token_with_source(ui_token=None, sync_env=True)
+                self.assertEqual(tok2, "hf_EnvToken111111")
+                self.assertIn("Biến môi trường", src2)
 
         # Kiểm tra redact_secrets ẩn token khỏi log & traceback
         leaked = "Error with hf_AbCdEfGhIjKlMnOpQrSt and ghp_1234567890abcdef and Authorization: Bearer secret123"
