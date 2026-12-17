@@ -2,6 +2,16 @@
 
 Tất cả các lỗi thực tế trên Google Colab và cải tiến ổn định đã được khắc phục trong phiên bản này.
 
+## [v2.1.2] — Tự động đồng bộ GitHub mới nhất trên Google Colab Notebook
+
+- **CELL 3 (`Hotver_Motion_Control.ipynb`):**
+  - Tự động `git clone` nếu chưa có source code; nếu đã có, tự động `git fetch` & `git pull --ff-only` từ nhánh `main` (tự động fallback sang `master` nếu remote chưa có nhánh `main`).
+  - Hiển thị rõ phiên bản (`CHANGELOG.md`), nhánh Git và mã commit hiện tại.
+  - Kiểm tra chặt chẽ mã thoát Git, không ghi đè thay đổi cục bộ chưa lưu, không xóa `models/`, `outputs/` hay cache.
+  - Tự động theo dõi SHA-256 của `requirements.txt` (`.requirements.sha256`) và chỉ chạy lại `install.sh` khi `requirements.txt` thay đổi.
+- **CELL 6 (`Hotver_Motion_Control.ipynb`):**
+  - Luôn gọi `stop_server()` dừng sạch Gradio server cũ trước khi khởi chạy phiên bản mới.
+
 ## [v2.1.1] — Tự động lấy Hugging Face Token (Ưu tiên Google Colab Secrets)
 
 - **Thứ tự ưu tiên lấy `HF_TOKEN` tự động (`core/model_loader.py`, `app.py`, `core/health_check.py`, `ui/interface.py`, `Hotver_Motion_Control.ipynb`):**
